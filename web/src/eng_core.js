@@ -98,6 +98,20 @@ async function nominatim(params){
   const j = await getJSON(`https://nominatim.openstreetmap.org/search?${new URLSearchParams(Object.assign({countrycodes:'gb', format:'jsonv2', limit:'1'}, params))}`);
   return j && j[0] ? { lon: +j[0].lon, lat: +j[0].lat } : null;
 }
+// Several matches for a free-text search, nearest to `near` ([lon, lat]) first when given.
+async function nominatimNear(text, near){
+  const wait = 1100 - (Date.now() - lastNominatim); if (wait > 0) await sleep(wait);
+  lastNominatim = Date.now();
+  const params = { countrycodes:'gb', format:'jsonv2', limit: near ? '10' : '1', q: text };
+  if (near) { const d = 0.6; params.viewbox = `${near[0]-d},${near[1]+d},${near[0]+d},${near[1]-d}`; } // preferred area, not a hard limit
+  const j = await getJSON(`https://nominatim.openstreetmap.org/search?${new URLSearchParams(params)}`);
+  const list = (j || []).map(x => ({ lon: +x.lon, lat: +x.lat, name: x.display_name || '' }));
+  if (near) list.sort((a, b) => dist([a.lon, a.lat], near) - dist([b.lon, b.lat], near));
+  return list[0] || null;
+}
+const MAX_APART = 50000; // metres; further apart than this and a place was almost certainly found in the wrong town
+// Short "which town" description of a found place, e.g. "Wigan" or "Newcastle upon Tyne".
+const whereIs = p => (p.district || (p.name ? p.name.split(',')[1] || '' : '')).trim();
 async function geocode(line, pc){
   const p = await postcode(pc);
   line = String(line || '').trim();

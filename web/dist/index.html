@@ -586,6 +586,20 @@ async function nominatim(params){
   const j = await getJSON(`https://nominatim.openstreetmap.org/search?${new URLSearchParams(Object.assign({countrycodes:'gb', format:'jsonv2', limit:'1'}, params))}`);
   return j && j[0] ? { lon: +j[0].lon, lat: +j[0].lat } : null;
 }
+// Several matches for a free-text search, nearest to `near` ([lon, lat]) first when given.
+async function nominatimNear(text, near){
+  const wait = 1100 - (Date.now() - lastNominatim); if (wait > 0) await sleep(wait);
+  lastNominatim = Date.now();
+  const params = { countrycodes:'gb', format:'jsonv2', limit: near ? '10' : '1', q: text };
+  if (near) { const d = 0.6; params.viewbox = `${near[0]-d},${near[1]+d},${near[0]+d},${near[1]-d}`; } // preferred area, not a hard limit
+  const j = await getJSON(`https://nominatim.openstreetmap.org/search?${new URLSearchParams(params)}`);
+  const list = (j || []).map(x => ({ lon: +x.lon, lat: +x.lat, name: x.display_name || '' }));
+  if (near) list.sort((a, b) => dist([a.lon, a.lat], near) - dist([b.lon, b.lat], near));
+  return list[0] || null;
+}
+const MAX_APART = 50000; // metres; further apart than this and a place was almost certainly found in the wrong town
+// Short "which town" description of a found place, e.g. "Wigan" or "Newcastle upon Tyne".
+const whereIs = p => (p.district || (p.name ? p.name.split(',')[1] || '' : '')).trim();
 async function geocode(line, pc){
   const p = await postcode(pc);
   line = String(line || '').trim();
@@ -650,13 +664,15 @@ const stripDistrict = (n, dd) => { n = cleanName(n); return dd && n.toLowerCase(
 async function analyse({ from, to, fromWord, toWord, time, mode, say }){
   const F = [from.lon, from.lat], T = [to.lon, to.lat];
   const sampleAt = mode === 'arrive' ? time - 45 : time + 5;
-  const noBus = `None of the buses near ${fromWord} go near ${toWord}. You might need to change buses, which this app doesn't handle yet.`;
+  const seen = [[from, fromWord], [to, toWord]].filter(([p]) => p.free && whereIs(p)).map(([p, w]) => `${w} in ${whereIs(p)}`);
+  const check = seen.length ? ` We found ${seen.join(' and ')}. If that's wrong, add the postcode.` : '';
+  const noBus = `None of the buses near ${fromWord} go near ${toWord}. You might need to change buses, which this app doesn't handle yet.${check}`;
 
   say(`Finding bus stops near ${fromWord}…`);
   let near = toStops(await getJSON(`${API}/stops.json?${bbox(F, 750)}`));
   near.forEach(s => { s.d = dist(F, [s.lon, s.lat]); s.name = stripDistrict(s.name, from.district); });
   near = near.filter(s => s.d <= 1000).sort((a, b) => a.d - b.d).slice(0, 25);
-  if (!near.length) throw new Error(`We couldn't find any bus stops near ${fromWord}.`);
+  if (!near.length) throw new Error(`We couldn't find any bus stops near ${fromWord}.${check}`);
 
   say(`Finding the buses that serve ${toWord}…`);
   const destStops = toStops(await getJSON(`${API}/stops.json?${bbox(T, 1100)}`)).filter(s => dist(T, [s.lon, s.lat]) <= NEAR_DEST);
@@ -734,7 +750,7 @@ async function analyse({ from, to, fromWord, toWord, time, mode, say }){
     opts.set(key, o);
   }
   const options = [...opts.values()].sort((a, b) => (Math.round(a.best.total) - Math.round(b.best.total)) || (a.stop.walk - b.stop.walk));
-  if (!options.length) throw new Error(`None of the buses near ${fromWord} stop within a 20-minute walk of ${toWord}.`);
+  if (!options.length) throw new Error(`None of the buses near ${fromWord} stop within a 20-minute walk of ${toWord}.${check}`);
   const alight = {};
   for (const a of ids) if (cands.get(a).walk <= MAX_DEST_WALK + 5) alight[a] = [cands.get(a).name, cands.get(a).walk];
   return { options, alight };
@@ -963,7 +979,7 @@ let here = null; // {lon, lat, pc, district} from "Use my location"
 function status(id, text, bad){ const s = $(id); s.textContent = text || ''; s.classList.toggle('bad', !!bad); }
 
 // One box: "24 Street Name, AB1 2CD", "EF3 4GH", or "Street Name, Town"
-async function place(text){
+async function place(text, near){
   text = String(text || '').trim();
   if (!text) throw new Error('Fill in both places.');
   const m = text.match(PC_RE);
@@ -974,14 +990,14 @@ async function place(text){
     return p;
   }
   let r = null;
-  try { r = await nominatim({ q: text }); } catch {}
+  try { r = await nominatimNear(text, near); } catch {}
   if (!r) throw new Error(`We couldn't find "${text}". Try adding the postcode.`);
   let pc = '', district = '';
   try {
     const j = await getJSON(`https://api.postcodes.io/postcodes?lon=${r.lon}&lat=${r.lat}&radius=1000&limit=1`);
     if (j.result && j.result[0]) { pc = j.result[0].postcode; district = j.result[0].admin_district || ''; }
   } catch {}
-  return { pc, lon: r.lon, lat: r.lat, label: text, exact: true, district, line: text, free: true };
+  return { pc, lon: r.lon, lat: r.lat, label: text, exact: true, district, name: r.name, line: text, free: true };
 }
 
 $('locate').addEventListener('click', e => {
@@ -1028,13 +1044,22 @@ async function findBuses(){
     $('busy-n').textContent = m ? `${Math.round(100 * m[1] / m[2])}%` : '…';
   };
   status('s1-status', 'Finding your places…');
-  let home;
-  if (here && $('home').value.startsWith('My location')) home = { pc: here.pc, lon: here.lon, lat: here.lat, label: 'your location', exact: true, district: here.district, line: '', gps: true };
-  else home = await place($('home').value);
-  const work = await place($('dest').value);
+  let home, work;
+  const gps = here && $('home').value.startsWith('My location');
+  const homeFirm = gps || PC_RE.test($('home').value), workFirm = PC_RE.test($('dest').value);
+  const getHome = near => gps ? { pc: here.pc, lon: here.lon, lat: here.lat, label: 'your location', exact: true, district: here.district, line: '', gps: true } : place($('home').value, near);
+  // Look up whichever place has a postcode (or GPS) first, then search for the other one near it,
+  // so "Westgate Road" finds the one in your town rather than the first one in the country.
+  if (!homeFirm && workFirm) { work = await place($('dest').value); home = await getHome([work.lon, work.lat]); }
+  else { home = await getHome(); work = await place($('dest').value, [home.lon, home.lat]); }
   home.input = $('home').value.trim(); work.input = $('dest').value.trim();
   work.name = $('dest-name').value.trim() || 'Work';
-  if (dist([home.lon, home.lat], [work.lon, work.lat]) < 500) throw new Error('Those two places are a short walk apart. Check them and try again.');
+  const apart = dist([home.lon, home.lat], [work.lon, work.lat]);
+  if (apart < 500) throw new Error('Those two places are a short walk apart. Check them and try again.');
+  if (apart > MAX_APART) {
+    const h = whereIs(home), w = whereIs(work), wn = work.name.toLowerCase();
+    throw new Error(`We found home${h ? ` in ${h}` : ''} and ${wn}${w ? ` in ${w}` : ''}, ${Math.round(apart / 1000)} km apart. If either is wrong, add its postcode and try again.`);
+  }
   status('s1-status', '');
   const arriveBy = $('arrive').value || '09:00';
   const wantBack = $('want-back').checked, leaveAt = $('leave').value || '17:00';
@@ -1081,7 +1106,11 @@ function optionList(jKey, title, options){
 }
 function renderOptions(){
   const { home, work, journeys } = found;
-  const nm = (p, fallback) => p.gps ? 'your location' : p.exact ? (p.input || p.label) : `the middle of ${p.pc}`;
+  const nm = (p, fallback) => {
+    const base = p.gps ? 'your location' : p.exact ? (p.input || p.label) : `the middle of ${p.pc}`;
+    const w = p.free ? whereIs(p) : '';
+    return w && !base.toLowerCase().includes(w.toLowerCase()) ? `${base} (found in ${w})` : base;
+  };
   $('places').textContent = `From ${nm(home)} to ${nm(work)}.`;
   $('s2-approx').hidden = !found.approx;
   const box = $('opt-sections'); box.textContent = '';

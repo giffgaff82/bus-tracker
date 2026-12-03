@@ -13,13 +13,15 @@ const stripDistrict = (n, dd) => { n = cleanName(n); return dd && n.toLowerCase(
 async function analyse({ from, to, fromWord, toWord, time, mode, say }){
   const F = [from.lon, from.lat], T = [to.lon, to.lat];
   const sampleAt = mode === 'arrive' ? time - 45 : time + 5;
-  const noBus = `None of the buses near ${fromWord} go near ${toWord}. You might need to change buses, which this app doesn't handle yet.`;
+  const seen = [[from, fromWord], [to, toWord]].filter(([p]) => p.free && whereIs(p)).map(([p, w]) => `${w} in ${whereIs(p)}`);
+  const check = seen.length ? ` We found ${seen.join(' and ')}. If that's wrong, add the postcode.` : '';
+  const noBus = `None of the buses near ${fromWord} go near ${toWord}. You might need to change buses, which this app doesn't handle yet.${check}`;
 
   say(`Finding bus stops near ${fromWord}…`);
   let near = toStops(await getJSON(`${API}/stops.json?${bbox(F, 750)}`));
   near.forEach(s => { s.d = dist(F, [s.lon, s.lat]); s.name = stripDistrict(s.name, from.district); });
   near = near.filter(s => s.d <= 1000).sort((a, b) => a.d - b.d).slice(0, 25);
-  if (!near.length) throw new Error(`We couldn't find any bus stops near ${fromWord}.`);
+  if (!near.length) throw new Error(`We couldn't find any bus stops near ${fromWord}.${check}`);
 
   say(`Finding the buses that serve ${toWord}…`);
   const destStops = toStops(await getJSON(`${API}/stops.json?${bbox(T, 1100)}`)).filter(s => dist(T, [s.lon, s.lat]) <= NEAR_DEST);
@@ -97,7 +99,7 @@ async function analyse({ from, to, fromWord, toWord, time, mode, say }){
     opts.set(key, o);
   }
   const options = [...opts.values()].sort((a, b) => (Math.round(a.best.total) - Math.round(b.best.total)) || (a.stop.walk - b.stop.walk));
-  if (!options.length) throw new Error(`None of the buses near ${fromWord} stop within a 20-minute walk of ${toWord}.`);
+  if (!options.length) throw new Error(`None of the buses near ${fromWord} stop within a 20-minute walk of ${toWord}.${check}`);
   const alight = {};
   for (const a of ids) if (cands.get(a).walk <= MAX_DEST_WALK + 5) alight[a] = [cands.get(a).name, cands.get(a).walk];
   return { options, alight };
